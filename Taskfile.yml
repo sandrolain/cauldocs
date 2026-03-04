@@ -1,0 +1,47 @@
+version: "3"
+
+tasks:
+  build:
+    desc: Compila i binari cauldocs e cauldocs-web
+    cmds:
+      - go build -o bin/cauldocs ./cmd/cauldocs
+      - go build -o bin/cauldocs-web ./cmd/cauldocs-web
+
+  test:
+    desc: Esegue i test con verifica copertura minima (80% sui package core)
+    cmds:
+      - go test ./...
+      - go test -coverprofile=coverage.out ./internal/core/...
+      - go tool cover -func=coverage.out
+      - |
+        COVERAGE=$(go tool cover -func=coverage.out | grep total | awk '{print $3}' | tr -d '%')
+        if (( $(echo "$COVERAGE < 80" | bc -l) )); then
+          echo "Copertura $COVERAGE% inferiore al minimo richiesto (80%)"
+          exit 1
+        fi
+
+  lint:
+    desc: Esegue tutti i linter
+    cmds:
+      - go vet ./...
+      - golangci-lint run ./...
+      - gosec ./...
+      - govulncheck ./...
+
+  licenses:
+    desc: Verifica le licenze delle dipendenze
+    cmds:
+      - go-licenses check ./...
+
+  security:
+    desc: Scansione di sicurezza con trivy
+    cmds:
+      - trivy fs .
+
+  check:
+    desc: Esegue lint + test + sicurezza + licenze
+    cmds:
+      - task: lint
+      - task: test
+      - task: security
+      - task: licenses

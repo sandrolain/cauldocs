@@ -1,0 +1,6 @@
+entries:
+  - path: docs/
+  - path: docs/spec/
+  - path: docs/requirements/
+  - path: docs/design-decisions/
+  - path: changelog/

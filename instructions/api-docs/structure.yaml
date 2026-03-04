@@ -1,0 +1,10 @@
+entries:
+  - path: docs/
+  - path: docs/api/
+  - path: docs/api/endpoints/
+  - path: docs/api/models/
+  - path: docs/api/authentication.md
+    template: "# Authentication\n\n"
+  - path: docs/api/errors.md
+    template: "# Error Codes\n\n"
+  - path: changelog/

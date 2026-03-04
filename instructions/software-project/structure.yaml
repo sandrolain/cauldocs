@@ -1,0 +1,11 @@
+entries:
+  - path: README.md
+    template: "# Project\n\n## Overview\n\n## Getting Started\n"
+  - path: CHANGELOG.md
+    template: "# Changelog\n\n## Unreleased\n"
+  - path: docs/
+  - path: docs/architecture/
+  - path: docs/decisions/
+  - path: CONTRIBUTING.md
+    template: "# Contributing\n\n## How to contribute\n"
+  - path: changelog/

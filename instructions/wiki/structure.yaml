@@ -1,0 +1,10 @@
+entries:
+  - path: docs/
+  - path: docs/pages/
+  - path: docs/index.md
+    template: "# Wiki Index\n\n"
+  - path: docs/glossary.md
+    template: "# Glossary\n\n"
+  - path: docs/faq.md
+    template: "# FAQ\n\n"
+  - path: changelog/
