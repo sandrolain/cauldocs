@@ -20,8 +20,8 @@ Throw raw information into it — notes, changelogs, API descriptions, anything 
 - **Autonomous placement** — the agent chooses the right file and section; you don't have to think about structure.
 - **Built-in instruction sets** — `software-project`, `api-docs`, `wiki`, `technical-spec` presets out of the box.
 - **Custom instructions** — drop a `.cauldocs/instructions.md` in your project to extend or override the default behaviour.
-- **Interactive TUI** — five-panel terminal UI with file tree, agent output, changed-files diff viewer, and live status.
-- **Multiple input modes** — inline argument, `--file`, piped stdin, or fully interactive chat loop (`-i`).
+- **Multiple TUIs** — `mix` runs headless with huh prompts; `view` opens a full Bubble Tea browser with file tree and Markdown preview.
+- **Multiple input modes** — inline argument, `--file`, piped stdin, or fully interactive chat loop (`mix -i`).
 - **Git-native** — staged changes and commit are handled by the tool; `git push` is always left to you.
 - **BYOK support** — use your own OpenAI-compatible key instead of GitHub Copilot (`auth: byok`).
 - **Language-aware** — set a BCP-47 language tag (`language: it`) and every document is written in that language.
@@ -82,48 +82,70 @@ language: en                      # BCP-47 tag — en, it, fr, de, …
 **Inline prompt:**
 
 ```bash
-cauldocs "We added OAuth2 login via GitHub. Users can now sign in with their GitHub account from the settings page."
+cauldocs mix "We added OAuth2 login via GitHub. Users can now sign in with their GitHub account from the settings page."
 ```
 
 **From a file:**
 
 ```bash
-cauldocs --file notes.txt
+cauldocs mix --file notes.txt
 ```
 
 **From stdin:**
 
 ```bash
-cat release-notes.md | cauldocs
+cat release-notes.md | cauldocs mix
 ```
 
 **Interactive chat loop:**
 
 ```bash
-cauldocs -i
+cauldocs mix -i
 ```
 
-The agent processes the input, updates the docs, shows a preview with the proposed commit message, and waits for your confirmation before committing.
+The agent processes the input, updates the docs, and waits for your confirmation before committing.
+
+### 4. Browse documentation
+
+```bash
+cauldocs view
+```
+
+Opens an interactive terminal viewer with a file tree on the left and a Markdown-rendered panel on the right.
 
 ---
 
 ## CLI reference
 
 ```
-cauldocs [flags] [prompt]
+cauldocs [global-flags] <subcommand> [flags] [args]
 
-Flags:
-  -i, --interactive        Start in interactive (chat-loop) mode
-  -f, --file string        Read prompt from file (use - for stdin)
+Global flags:
   -m, --model string       Override the model specified in config
   -c, --config string      Path to .cauldocs.yaml (auto-detected by default)
   -d, --debug              Enable verbose debug logging
   -h, --help               Show help
 
 Subcommands:
-  init     Initialise .cauldocs.yaml and the documentation structure in the current repository
+  mix      Ingest information into the documentation (main command)
+  view     Browse documentation in an interactive terminal viewer
+  config   Show or edit the current .cauldocs.yaml configuration
+  clean    Remove the .cauldocs cache directory
+  init     Initialise .cauldocs.yaml and the documentation structure
   status   Show the state of the documentation against the expected structure
 ```
+
+### mix
+
+```
+cauldocs mix [flags] [prompt]
+
+Flags:
+  -i, --interactive   Start in interactive (chat-loop) mode
+  -f, --file string   Read prompt from a file
+```
+
+If no argument or flag is provided and stdin is a terminal, an interactive text editor opens.
 
 ---
 
@@ -170,13 +192,19 @@ your-project/
 
 ## TUI keyboard reference
 
+> The `mix` command has no TUI — it uses interactive prompts (huh). The `view` command opens a full Bubble Tea TUI.
+
+### `cauldocs view`
+
 | Key | Action |
 |-----|--------|
-| `Tab` / `Shift+Tab` | Cycle focus between panels |
-| `↑` / `↓` | Navigate list in focused panel |
-| `Enter` | Open file / diff viewer |
-| `Esc` | Close viewer, return to main view |
-| `Ctrl+C` | Quit |
+| `Tab` | Switch focus between file tree and content panel |
+| `↑` / `k` | Move selection up |
+| `↓` / `j` | Move selection down |
+| `Enter` | Open selected file |
+| `g` / `G` | Jump to top / bottom |
+| `PgUp` / `PgDn` | Scroll content panel |
+| `q` / `Ctrl+C` | Quit |
 
 ---
 
