@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"cauldocs/internal/core"
 
@@ -131,4 +134,78 @@ func ShowAuditAnalysisWritten(path string) {
 	fmt.Println()
 	fmt.Println(dimStyle.Render("You can answer the questions in the file and run:"))
 	fmt.Println(dimStyle.Render("  cauldocs mix -f " + path))
+}
+
+// auditSpinner manages a simple terminal spinner for the audit command.
+// It writes animated frames to stderr so it does not interfere with agent
+// streaming output on stdout.
+type auditSpinner struct {
+	mu      sync.Mutex
+	label   string
+	stopCh  chan struct{}
+	doneCh  chan struct{}
+	running bool
+}
+
+// StartAuditSpinner starts an animated spinner on stderr with the given label
+// and returns a stop function. The stop function is idempotent.
+// The spinner is also stopped automatically when ctx is cancelled.
+func StartAuditSpinner(ctx context.Context, label string) func() {
+	s := &auditSpinner{
+		label:  label,
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+	}
+	s.running = true
+	go s.run(ctx)
+	return func() {
+		s.mu.Lock()
+		if !s.running {
+			s.mu.Unlock()
+			return
+		}
+		s.running = false
+		s.mu.Unlock()
+		close(s.stopCh)
+		<-s.doneCh
+	}
+}
+
+func (s *auditSpinner) run(ctx context.Context) {
+	defer close(s.doneCh)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	i := 0
+	for {
+		select {
+		case <-ctx.Done():
+			s.clearLine()
+			return
+		case <-s.stopCh:
+			s.clearLine()
+			return
+		case <-ticker.C:
+			frame := spinnerFrames[i%len(spinnerFrames)]
+			line := spinnerStyle.Render(frame) + " " + dimStyle.Render(s.label)
+			fmt.Fprintf(os.Stderr, "\r%s", line)
+			i++
+		}
+	}
+}
+
+func (s *auditSpinner) clearLine() {
+	// Overwrite the spinner line with spaces then return to column 0.
+	fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", 80))
+}
+
+// AuditPhaseLabel returns a human-readable label for an audit phase.
+func AuditPhaseLabel(phase core.AuditPhase) string {
+	switch phase {
+	case core.AuditPhaseAnalysis:
+		return "Analysing documentation…"
+	case core.AuditPhaseIntegration:
+		return "Integrating answers into documentation…"
+	default:
+		return "Working…"
+	}
 }

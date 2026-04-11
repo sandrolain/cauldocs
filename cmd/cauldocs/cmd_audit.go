@@ -7,7 +7,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	rootpkg "cauldocs"
 	"cauldocs/internal/core"
@@ -110,8 +109,20 @@ func runAudit(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	var stopSpinner func()
+	stopSpinnerOnce := func() {
+		if stopSpinner != nil {
+			stopSpinner()
+			stopSpinner = nil
+		}
+	}
+
 	hooks := core.AuditHooks{
-		OnProgress: tui.ShowProgress,
+		OnProgress: func(msg string) {
+			// Stop the spinner on first streaming chunk so output does not mix.
+			stopSpinnerOnce()
+			tui.ShowProgress(msg)
+		},
 		OnLog: func(level, msg string) {
 			if debug {
 				tui.ShowLog(level, msg)
@@ -119,6 +130,12 @@ func runAudit(cmd *cobra.Command, args []string) error {
 			if logFile != nil {
 				fmt.Fprintf(logFile, "[%s] %s\n", level, msg) //nolint:errcheck
 			}
+		},
+		OnPhaseStart: func(phase core.AuditPhase) {
+			stopSpinner = tui.StartAuditSpinner(ctx, tui.AuditPhaseLabel(phase))
+		},
+		OnPhaseEnd: func(_ core.AuditPhase) {
+			stopSpinnerOnce()
 		},
 		OnQuestionsReady: func(questions []core.Question) (map[string]string, error) {
 			return tui.PresentQuestions(ctx, questions)
@@ -128,8 +145,7 @@ func runAudit(cmd *cobra.Command, args []string) error {
 		OnCommitConfirm:   tui.ConfirmCommit,
 	}
 
-	runCtx, runCancel := context.WithTimeout(ctx, time.Duration(cfg.AgentTimeout)*time.Second)
-	defer runCancel()
-
-	return runner.Audit(runCtx, mode, flagAuditOutput, hooks)
+	// Pass the raw signal context to Audit: per-phase timeouts are managed
+	// inside the runner so Turn 2 gets a fresh full timeout after user interaction.
+	return runner.Audit(ctx, mode, flagAuditOutput, hooks)
 }

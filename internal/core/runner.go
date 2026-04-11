@@ -45,12 +45,28 @@ type Question struct {
 	Required bool     `json:"required"`
 }
 
+// AuditPhase identifies a named phase of the audit flow.
+type AuditPhase string
+
+const (
+	// AuditPhaseAnalysis is the Turn-1 phase: the agent reads docs and proposes questions / report.
+	AuditPhaseAnalysis AuditPhase = "analysis"
+	// AuditPhaseIntegration is the Turn-2 phase (interactive mode only): the agent writes answers into docs.
+	AuditPhaseIntegration AuditPhase = "integration"
+)
+
 // AuditHooks contains callbacks for the audit flow.
 type AuditHooks struct {
 	// OnProgress receives streaming text chunks from the assistant.
 	OnProgress func(message string)
 	// OnLog receives diagnostic messages.
 	OnLog func(level, msg string)
+	// OnPhaseStart is called just before a blocking agent phase begins.
+	// Use it to show a spinner or status indicator to the user.
+	OnPhaseStart func(phase AuditPhase)
+	// OnPhaseEnd is called immediately after a blocking agent phase completes (success or error).
+	// Use it to stop the spinner.
+	OnPhaseEnd func(phase AuditPhase)
 	// OnQuestionsReady is invoked in AuditModeInteractive with the proposed questions.
 	// It must return a map of question ID → answer string.
 	// Return a non-nil error to abort the audit.
@@ -816,12 +832,15 @@ func (r *copilotRunner) Audit(ctx context.Context, mode AuditMode, outputPath st
 			"After calling the tool, stop and do NOT modify any files."
 
 		client1 := copilot.NewClient(&copilot.ClientOptions{LogLevel: "error"})
-		if err := client1.Start(ctx); err != nil {
+		t1Ctx, t1Cancel := context.WithTimeout(ctx, time.Duration(r.cfg.AgentTimeout)*time.Second)
+		if err := client1.Start(t1Ctx); err != nil {
+			t1Cancel()
 			return fmt.Errorf("starting copilot client (turn 1): %w", err)
 		}
 
-		session1, err := client1.CreateSession(ctx, buildSessionCfg(t1Tools, t1Names, t1SysMsg))
+		session1, err := client1.CreateSession(t1Ctx, buildSessionCfg(t1Tools, t1Names, t1SysMsg))
 		if err != nil {
+			t1Cancel()
 			client1.Stop() //nolint:errcheck
 			return fmt.Errorf("creating audit session (turn 1): %w", err)
 		}
@@ -829,9 +848,16 @@ func (r *copilotRunner) Audit(ctx context.Context, mode AuditMode, outputPath st
 
 		auditPrompt := "Analyse the current documentation and identify information gaps. " +
 			"Use the list_docs and read_doc tools to review all files, then proceed according to your audit instructions."
-		_, sendErr := session1.SendAndWait(ctx, copilot.MessageOptions{Prompt: auditPrompt})
+		if hooks.OnPhaseStart != nil {
+			hooks.OnPhaseStart(AuditPhaseAnalysis)
+		}
+		_, sendErr := session1.SendAndWait(t1Ctx, copilot.MessageOptions{Prompt: auditPrompt})
 		session1.Destroy() //nolint:errcheck
 		client1.Stop()     //nolint:errcheck
+		t1Cancel()
+		if hooks.OnPhaseEnd != nil {
+			hooks.OnPhaseEnd(AuditPhaseAnalysis)
+		}
 
 		if sendErr != nil {
 			if errors.Is(sendErr, context.Canceled) {
@@ -869,25 +895,35 @@ func (r *copilotRunner) Audit(ctx context.Context, mode AuditMode, outputPath st
 
 		t2SysMsg := baseSysMsg + "\n\n---\n\n" +
 			"AUDIT MODE (Interactive) — Integration: the user has answered the questions from the analysis phase. " +
-			"Update the documentation with the provided information using the available write tools, " +
-			"then call `complete_task` with a descriptive commit message."
+			"Your ONLY task now is to update the documentation files with the provided information. " +
+			"Use write_doc and other available tools to make the changes, then call complete_task with a descriptive commit message. " +
+			"Do NOT ask the user any further questions. Do NOT use the ask_user tool. " +
+			"Do NOT request more information. If an answer is ambiguous, make a reasonable assumption and document it inline."
 
 		client2 := copilot.NewClient(&copilot.ClientOptions{LogLevel: "error"})
-		if err := client2.Start(ctx); err != nil {
+		t2Ctx, t2Cancel := context.WithTimeout(ctx, time.Duration(r.cfg.AgentTimeout)*time.Second)
+		if err := client2.Start(t2Ctx); err != nil {
+			t2Cancel()
 			return fmt.Errorf("starting copilot client (turn 2): %w", err)
 		}
 
-		session2, err := client2.CreateSession(ctx, buildSessionCfg(t2Tools, t2Names, t2SysMsg))
+		session2, err := client2.CreateSession(t2Ctx, buildSessionCfg(t2Tools, t2Names, t2SysMsg))
 		if err != nil {
+			t2Cancel()
 			client2.Stop() //nolint:errcheck
 			return fmt.Errorf("creating audit session (turn 2): %w", err)
 		}
 		progressOn(session2)
 
+		if hooks.OnPhaseStart != nil {
+			hooks.OnPhaseStart(AuditPhaseIntegration)
+		}
+
 		// Build self-contained Turn 2 prompt (no shared conversation history).
 		var sb strings.Builder
 		sb.WriteString("The user has answered the following questions that were identified during the documentation audit. " +
-			"Update the documentation with the provided information.\n\n" +
+			"Update the documentation with the provided information. " +
+			"Do NOT ask any further questions — just write the files and call complete_task.\n\n" +
 			"Questions and answers:\n\n")
 		for _, q := range capturedQuestions {
 			if ans, ok := answers[q.ID]; ok && ans != "" {
@@ -895,9 +931,13 @@ func (r *copilotRunner) Audit(ctx context.Context, mode AuditMode, outputPath st
 			}
 		}
 
-		_, intErr := session2.SendAndWait(ctx, copilot.MessageOptions{Prompt: sb.String()})
+		_, intErr := session2.SendAndWait(t2Ctx, copilot.MessageOptions{Prompt: sb.String()})
 		session2.Destroy() //nolint:errcheck
 		client2.Stop()     //nolint:errcheck
+		t2Cancel()
+		if hooks.OnPhaseEnd != nil {
+			hooks.OnPhaseEnd(AuditPhaseIntegration)
+		}
 
 		if intErr != nil {
 			if errors.Is(intErr, context.Canceled) {
@@ -954,11 +994,18 @@ func (r *copilotRunner) Audit(ctx context.Context, mode AuditMode, outputPath st
 
 		auditPrompt := "Analyse the current documentation and identify information gaps. " +
 			"Use the list_docs and read_doc tools to review all files, then proceed according to your audit instructions."
-		if _, err := session.SendAndWait(ctx, copilot.MessageOptions{Prompt: auditPrompt}); err != nil {
-			if errors.Is(err, context.Canceled) {
+		if hooks.OnPhaseStart != nil {
+			hooks.OnPhaseStart(AuditPhaseAnalysis)
+		}
+		_, analysisErr := session.SendAndWait(ctx, copilot.MessageOptions{Prompt: auditPrompt})
+		if hooks.OnPhaseEnd != nil {
+			hooks.OnPhaseEnd(AuditPhaseAnalysis)
+		}
+		if analysisErr != nil {
+			if errors.Is(analysisErr, context.Canceled) {
 				return nil
 			}
-			return fmt.Errorf("audit analysis: %w", err)
+			return fmt.Errorf("audit analysis: %w", analysisErr)
 		}
 
 		if capturedAnalysis == "" {
