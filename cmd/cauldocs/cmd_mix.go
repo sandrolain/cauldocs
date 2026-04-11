@@ -92,7 +92,8 @@ func runMix(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	loader := instructions.NewEmbeddedLoader(rootpkg.InstructionsFS, projectDir)
+	loader := instructions.NewEmbeddedLoader(rootpkg.InstructionsFS, projectDir).
+		WithProjectDescription(cfg.ProjectDescription)
 	set, err := loader.Load(cfg.Instructions)
 	if err != nil {
 		return fmt.Errorf("loading instructions: %w", err)
@@ -127,7 +128,7 @@ func runMix(cmd *cobra.Command, args []string) error {
 	var prompt string
 	switch {
 	case flagMixFile != "":
-		prompt, err = readPromptFile(flagMixFile)
+		prompt, err = readOrExtractFile(ctx, flagMixFile, cfg)
 		if err != nil {
 			return err
 		}

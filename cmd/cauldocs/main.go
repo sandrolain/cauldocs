@@ -33,6 +33,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVarP(&flagDebug, "debug", "d", false, "enable verbose debug logging")
 
 	rootCmd.AddCommand(mixCmd)
+	rootCmd.AddCommand(auditCmd)
 	rootCmd.AddCommand(viewCmd)
 	rootCmd.AddCommand(configCmd)
 	rootCmd.AddCommand(cleanCmd)

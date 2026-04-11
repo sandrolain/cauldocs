@@ -11,6 +11,8 @@ import (
 
 	"cauldocs/internal/core"
 	"cauldocs/internal/core/config"
+	"cauldocs/internal/core/extractor"
+	"cauldocs/internal/tui"
 
 	"github.com/charmbracelet/huh"
 	gogit "github.com/go-git/go-git/v5"
@@ -207,6 +209,67 @@ func readPromptFile(path string) (string, error) {
 		return "", fmt.Errorf("reading prompt file: %w", err)
 	}
 	return strings.TrimSpace(string(data)), nil
+}
+
+// readOrExtractFile reads a file as plain text or, if the extension requires it,
+// offers the user a choice of extractor and converts the content to Markdown.
+// Stdin ("-") is always passed through as plain text.
+func readOrExtractFile(ctx context.Context, path string, cfg *config.Config) (string, error) {
+	// Stdin is always plain text.
+	if path == "-" {
+		return readPromptFile(path)
+	}
+
+	// Resolve absolute path for extractor invocations.
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolving file path: %w", err)
+	}
+
+	// Check whether extraction is needed for this file extension.
+	if !extractor.NeedsExtraction(abs) {
+		return readPromptFile(path)
+	}
+
+	// Retrieve extractor config (may be nil).
+	var doclingPath, pandocPath string
+	if cfg.Extractors != nil {
+		doclingPath = cfg.Extractors.DoclingPath
+		pandocPath = cfg.Extractors.PandocPath
+	}
+
+	// Build composite extractor and find candidates for the extension.
+	comp := extractor.Detect(doclingPath, pandocPath)
+	ext := extractor.ExtensionOf(abs)
+	candidates := comp.CandidatesFor(ext)
+
+	// Skip confirmation if config says so.
+	skipConfirm := cfg.Extractors != nil && !cfg.Extractors.ConfirmExtraction()
+	var chosen extractor.TextExtractor
+	if skipConfirm {
+		if len(candidates) == 0 {
+			return "", fmt.Errorf("%w for file %q", extractor.ErrUnsupportedFormat, path)
+		}
+		chosen = candidates[0]
+	} else {
+		chosen, err = tui.SelectExtractor(ctx, filepath.Base(path), candidates)
+		if err != nil {
+			return "", err
+		}
+		if chosen == nil {
+			// User cancelled — return empty string (mix will exit cleanly).
+			return "", nil
+		}
+	}
+
+	tui.ShowExtractionStart(chosen.Name(), filepath.Base(path))
+	content, err := chosen.Extract(ctx, abs)
+	if err != nil {
+		return "", fmt.Errorf("extracting %q: %w", path, err)
+	}
+	tui.ShowExtractionDone(filepath.Base(path), len([]rune(content)))
+
+	return content, nil
 }
 
 // resolveModel ensures cfg.Model is set to a model that actually exists in the

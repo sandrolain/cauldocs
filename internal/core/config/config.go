@@ -29,6 +29,28 @@ type ProviderConfig struct {
 	APIKeyEnv string `yaml:"api_key_env"`
 }
 
+// ExtractorsConfig configures the external text-extraction tools (docling, pandoc).
+type ExtractorsConfig struct {
+	// Prefer is the name of the extractor to prefer when both support a format.
+	// Allowed values: "docling", "pandoc", "auto" (default: "auto").
+	Prefer string `yaml:"prefer,omitempty"`
+	// DoclingPath is the path to the docling binary (default: "docling", searched in PATH).
+	DoclingPath string `yaml:"docling_path,omitempty"`
+	// PandocPath is the path to the pandoc binary (default: "pandoc", searched in PATH).
+	PandocPath string `yaml:"pandoc_path,omitempty"`
+	// Confirm controls whether the user is asked to confirm before extraction.
+	// Defaults to true. Set to false for non-interactive pipelines.
+	Confirm *bool `yaml:"confirm,omitempty"`
+}
+
+// ConfirmExtraction returns true if the user should be asked to confirm before extraction.
+func (e *ExtractorsConfig) ConfirmExtraction() bool {
+	if e == nil || e.Confirm == nil {
+		return true
+	}
+	return *e.Confirm
+}
+
 // Config represents the project configuration loaded from .cauldocs.yaml.
 type Config struct {
 	Instructions string `yaml:"instructions"`
@@ -42,6 +64,12 @@ type Config struct {
 	// Defaults to "en" if not specified.
 	CommitLanguage string          `yaml:"commit_language,omitempty"`
 	Provider       *ProviderConfig `yaml:"provider,omitempty"`
+	// ProjectDescription is an optional free-text description of the project injected
+	// into the agent system message as a "## Project Context" section.
+	// For longer descriptions, use the .cauldocs/project.md file instead.
+	ProjectDescription string `yaml:"project_description,omitempty"`
+	// Extractors configures the external text-extraction tools.
+	Extractors *ExtractorsConfig `yaml:"extractors,omitempty"`
 	// Debug enables verbose diagnostic logging (tool calls, permission requests, session events).
 	// Can also be activated at runtime with the --debug CLI flag.
 	Debug bool `yaml:"debug,omitempty"`
@@ -51,6 +79,9 @@ type Config struct {
 	// AgentTimeout is the maximum seconds to wait for the agent to complete a task.
 	// Defaults to 300 (5 minutes). Increase for complex prompts or slow networks.
 	AgentTimeout int `yaml:"agent_timeout,omitempty"`
+	// AuditMaxQuestions is the maximum number of questions the agent may propose
+	// during an interactive audit session. Defaults to 10.
+	AuditMaxQuestions int `yaml:"audit_max_questions,omitempty"`
 }
 
 // Load searches for .cauldocs.yaml starting from startDir and walking up parent
@@ -115,6 +146,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AgentTimeout <= 0 {
 		c.AgentTimeout = 300
+	}
+	if c.AuditMaxQuestions <= 0 {
+		c.AuditMaxQuestions = 10
 	}
 }
 

@@ -24,6 +24,45 @@ var ErrNoGitRoot = errors.New("no git repository found")
 // ErrPathTraversal is returned when a tool call attempts to access a path outside docs_path.
 var ErrPathTraversal = errors.New("path traversal: path is outside docs_path")
 
+// AuditMode controls how the audit session operates.
+type AuditMode int
+
+const (
+	// AuditModeInteractive presents questions interactively via TUI and integrates
+	// the user's answers into the documentation.
+	AuditModeInteractive AuditMode = iota
+	// AuditModeFile asks the agent to produce a Markdown analysis report written
+	// to a file, without modifying the documentation.
+	AuditModeFile
+)
+
+// Question is a single question proposed by the agent during an audit session.
+type Question struct {
+	ID       string   `json:"id"`
+	Category string   `json:"category"` // e.g. "architecture", "changelog", "api"
+	Text     string   `json:"text"`
+	Choices  []string `json:"choices,omitempty"` // nil or empty → free-form answer
+	Required bool     `json:"required"`
+}
+
+// AuditHooks contains callbacks for the audit flow.
+type AuditHooks struct {
+	// OnProgress receives streaming text chunks from the assistant.
+	OnProgress func(message string)
+	// OnLog receives diagnostic messages.
+	OnLog func(level, msg string)
+	// OnQuestionsReady is invoked in AuditModeInteractive with the proposed questions.
+	// It must return a map of question ID → answer string.
+	// Return a non-nil error to abort the audit.
+	OnQuestionsReady func(questions []Question) (map[string]string, error)
+	// OnAnalysisWritten is invoked in AuditModeFile with the path of the written file.
+	OnAnalysisWritten func(path string)
+	// OnChanges is invoked (Mode A only) with the list of files modified after answers are integrated.
+	OnChanges func(changedFiles []string)
+	// OnCommitConfirm is invoked (Mode A only) after doc updates for the user to confirm the commit.
+	OnCommitConfirm func(proposedMessage string) (confirmedMessage string, err error)
+}
+
 // CoreHooks contains callbacks that adapt the core runner to a specific UI layer (TUI or web).
 type CoreHooks struct {
 	// OnUserInputRequest is invoked when the agent needs clarification from the user.
@@ -51,6 +90,7 @@ type CoreHooks struct {
 // Runner drives a single documentation update session.
 type Runner interface {
 	Run(ctx context.Context, prompt string, hooks CoreHooks) error
+	Audit(ctx context.Context, mode AuditMode, outputPath string, hooks AuditHooks) error
 }
 
 // copilotRunner implements Runner using the GitHub Copilot SDK.
@@ -635,6 +675,317 @@ func (r *copilotRunner) resolveDocPath(relPath string, logf func(string, string,
 		return "", fmt.Errorf("%w: %s", ErrPathTraversal, relPath)
 	}
 	return abs, nil
+}
+
+// ---------- Audit ----------
+
+// proposeQuestionsParams is the parameter struct for the propose_questions tool.
+type proposeQuestionsParams struct {
+	Questions []Question `json:"questions" jsonschema:"List of questions to ask the user about missing documentation"`
+}
+
+// writeAnalysisParams is the parameter struct for the write_analysis tool (Mode B).
+type writeAnalysisParams struct {
+	Content string `json:"content" jsonschema:"Full Markdown content of the audit analysis report"`
+}
+
+// Audit runs an audit session against the current documentation.
+//
+// In AuditModeInteractive (mode A):
+//  1. The agent analyses docs and proposes questions via the propose_questions tool.
+//  2. hooks.OnQuestionsReady is invoked; answers are collected from the user.
+//  3. Answers are fed back in a second turn; the agent updates the docs.
+//  4. Commit flow (same as Run).
+//
+// In AuditModeFile (mode B):
+//  1. The agent produces a Markdown analysis via the write_analysis tool.
+//  2. The content is written to outputPath (default: .cauldocs/audit-<date>.md).
+//  3. hooks.OnAnalysisWritten is invoked with the absolute path.
+func (r *copilotRunner) Audit(ctx context.Context, mode AuditMode, outputPath string, hooks AuditHooks) error {
+	logf := func(level, format string, args ...any) {
+		if hooks.OnLog != nil {
+			hooks.OnLog(level, fmt.Sprintf(format, args...))
+		}
+	}
+
+	// Build provider config once; reused across both sessions.
+	var provider *copilot.ProviderConfig
+	if r.cfg.Auth == "byok" && r.cfg.Provider != nil {
+		provider = &copilot.ProviderConfig{
+			Type:    r.cfg.Provider.Type,
+			BaseURL: r.cfg.Provider.BaseURL,
+			APIKey:  os.Getenv(r.cfg.Provider.APIKeyEnv),
+		}
+	}
+
+	// Build the base system message (instruction set + audit overlay); reused by both turns.
+	baseSysMsg := r.buildSystemMessage()
+	if r.instruction.AuditSystemMessage != "" {
+		baseSysMsg += "\n\n---\n\n" + r.instruction.AuditSystemMessage
+	}
+
+	// buildSessionCfg constructs a SessionConfig from a tool list and a full system message.
+	buildSessionCfg := func(tools []copilot.Tool, toolNames []string, sysMsgContent string) *copilot.SessionConfig {
+		sm := copilot.SystemMessageConfig{Mode: "replace", Content: sysMsgContent}
+		return &copilot.SessionConfig{
+			Model:          r.cfg.Model,
+			SystemMessage:  &sm,
+			Tools:          tools,
+			AvailableTools: toolNames,
+			Streaming:      true,
+			Provider:       provider,
+			InfiniteSessions: &copilot.InfiniteSessionConfig{
+				Enabled: copilot.Bool(false),
+			},
+			Hooks: &copilot.SessionHooks{
+				OnPreToolUse: func(input copilot.PreToolUseHookInput, _ copilot.HookInvocation) (*copilot.PreToolUseHookOutput, error) {
+					logf("debug", "audit:hook:pre_tool_use tool=%s", input.ToolName)
+					for _, allowed := range toolNames {
+						if input.ToolName == allowed {
+							return &copilot.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
+						}
+					}
+					return &copilot.PreToolUseHookOutput{
+						PermissionDecision:       "deny",
+						PermissionDecisionReason: fmt.Sprintf("tool %q is not available in audit mode", input.ToolName),
+					}, nil
+				},
+			},
+			OnPermissionRequest: func(req copilot.PermissionRequest, _ copilot.PermissionInvocation) (copilot.PermissionRequestResult, error) {
+				logf("debug", "audit:permission:request kind=%s toolCallId=%s", req.Kind, req.ToolCallID)
+				for _, key := range []string{"path", "file_path", "filepath"} {
+					if raw, ok := req.Extra[key]; ok {
+						if p, ok2 := raw.(string); ok2 && p != "" {
+							abs := filepath.Clean(filepath.Join(r.docsPath, filepath.FromSlash(p)))
+							if filepath.IsAbs(p) {
+								abs = filepath.Clean(filepath.FromSlash(p))
+							}
+							if !docstructure.IsAllowedPath(r.docsPath, abs) {
+								logf("warn", "audit:permission:deny path=%s is outside docs_path", p)
+								return copilot.PermissionRequestResult{Kind: "denied"}, nil
+							}
+						}
+					}
+				}
+				return copilot.PermissionRequestResult{Kind: "approved"}, nil
+			},
+		}
+	}
+
+	progressOn := func(session *copilot.Session) {
+		session.On(func(event copilot.SessionEvent) {
+			if event.Type == copilot.AssistantMessageDelta && hooks.OnProgress != nil && event.Data.DeltaContent != nil {
+				hooks.OnProgress(*event.Data.DeltaContent)
+			}
+		})
+	}
+
+	switch mode {
+	case AuditModeInteractive:
+		// =====================================================================
+		// Turn 1: analyse docs and propose questions.
+		// The client is stopped BEFORE user interaction to avoid CLI timeout.
+		// =====================================================================
+		var capturedQuestions []Question
+		var dummyCommit string
+		t1BaseTools := r.buildTools(&dummyCommit, logf)
+		maxQDesc := fmt.Sprintf("Call this tool to propose a structured list of questions for the user (maximum %d questions). "+
+			"After calling this tool, stop and wait — do NOT modify any files yet.", r.cfg.AuditMaxQuestions)
+		t1Tools := append(t1BaseTools, copilot.DefineTool(
+			"propose_questions",
+			maxQDesc,
+			func(p proposeQuestionsParams, _ copilot.ToolInvocation) (string, error) {
+				logf("debug", "tool:propose_questions count=%d", len(p.Questions))
+				qs := p.Questions
+				if max := r.cfg.AuditMaxQuestions; max > 0 && len(qs) > max {
+					logf("debug", "tool:propose_questions clamped to %d", max)
+					qs = qs[:max]
+				}
+				capturedQuestions = qs
+				return fmt.Sprintf("%d questions captured. Awaiting user responses.", len(qs)), nil
+			}))
+		t1Names := make([]string, len(t1Tools))
+		for i, t := range t1Tools {
+			t1Names[i] = t.Name
+		}
+		logf("debug", "audit:turn1:whitelist tools=%v", t1Names)
+
+		t1SysMsg := baseSysMsg + "\n\n---\n\n" +
+			"AUDIT MODE (Interactive): analyse the documentation, identify information gaps, " +
+			"then call `propose_questions` with a structured list of questions. " +
+			"After calling the tool, stop and do NOT modify any files."
+
+		client1 := copilot.NewClient(&copilot.ClientOptions{LogLevel: "error"})
+		if err := client1.Start(ctx); err != nil {
+			return fmt.Errorf("starting copilot client (turn 1): %w", err)
+		}
+
+		session1, err := client1.CreateSession(ctx, buildSessionCfg(t1Tools, t1Names, t1SysMsg))
+		if err != nil {
+			client1.Stop() //nolint:errcheck
+			return fmt.Errorf("creating audit session (turn 1): %w", err)
+		}
+		progressOn(session1)
+
+		auditPrompt := "Analyse the current documentation and identify information gaps. " +
+			"Use the list_docs and read_doc tools to review all files, then proceed according to your audit instructions."
+		_, sendErr := session1.SendAndWait(ctx, copilot.MessageOptions{Prompt: auditPrompt})
+		session1.Destroy() //nolint:errcheck
+		client1.Stop()     //nolint:errcheck
+
+		if sendErr != nil {
+			if errors.Is(sendErr, context.Canceled) {
+				return nil
+			}
+			return fmt.Errorf("audit analysis: %w", sendErr)
+		}
+
+		if hooks.OnQuestionsReady == nil || len(capturedQuestions) == 0 {
+			return nil
+		}
+
+		// =====================================================================
+		// Collect answers — no Copilot client is active during this phase.
+		// =====================================================================
+		answers, answersErr := hooks.OnQuestionsReady(capturedQuestions)
+		if answersErr != nil {
+			return fmt.Errorf("collecting answers: %w", answersErr)
+		}
+		if len(answers) == 0 {
+			return nil
+		}
+
+		// =====================================================================
+		// Turn 2: integrate answers into documentation.
+		// Fresh client + session: no risk of CLI timeout from user wait above.
+		// =====================================================================
+		var proposedCommitMsg string
+		t2Tools := r.buildTools(&proposedCommitMsg, logf)
+		t2Names := make([]string, len(t2Tools))
+		for i, t := range t2Tools {
+			t2Names[i] = t.Name
+		}
+		logf("debug", "audit:turn2:whitelist tools=%v", t2Names)
+
+		t2SysMsg := baseSysMsg + "\n\n---\n\n" +
+			"AUDIT MODE (Interactive) — Integration: the user has answered the questions from the analysis phase. " +
+			"Update the documentation with the provided information using the available write tools, " +
+			"then call `complete_task` with a descriptive commit message."
+
+		client2 := copilot.NewClient(&copilot.ClientOptions{LogLevel: "error"})
+		if err := client2.Start(ctx); err != nil {
+			return fmt.Errorf("starting copilot client (turn 2): %w", err)
+		}
+
+		session2, err := client2.CreateSession(ctx, buildSessionCfg(t2Tools, t2Names, t2SysMsg))
+		if err != nil {
+			client2.Stop() //nolint:errcheck
+			return fmt.Errorf("creating audit session (turn 2): %w", err)
+		}
+		progressOn(session2)
+
+		// Build self-contained Turn 2 prompt (no shared conversation history).
+		var sb strings.Builder
+		sb.WriteString("The user has answered the following questions that were identified during the documentation audit. " +
+			"Update the documentation with the provided information.\n\n" +
+			"Questions and answers:\n\n")
+		for _, q := range capturedQuestions {
+			if ans, ok := answers[q.ID]; ok && ans != "" {
+				sb.WriteString(fmt.Sprintf("**%s** (%s): %s\n\n", q.Text, q.Category, ans))
+			}
+		}
+
+		_, intErr := session2.SendAndWait(ctx, copilot.MessageOptions{Prompt: sb.String()})
+		session2.Destroy() //nolint:errcheck
+		client2.Stop()     //nolint:errcheck
+
+		if intErr != nil {
+			if errors.Is(intErr, context.Canceled) {
+				return nil
+			}
+			return fmt.Errorf("integrating answers: %w", intErr)
+		}
+
+		return r.handleCommit(proposedCommitMsg, CoreHooks{
+			OnChanges:       hooks.OnChanges,
+			OnCommitConfirm: hooks.OnCommitConfirm,
+			OnLog:           hooks.OnLog,
+		})
+
+	case AuditModeFile:
+		// =====================================================================
+		// Single-session flow: no user interaction mid-session.
+		// =====================================================================
+		var capturedAnalysis string
+		var dummyCommit string
+		fileBaseTools := r.buildTools(&dummyCommit, logf)
+		fileTools := append(fileBaseTools, copilot.DefineTool(
+			"write_analysis",
+			"Call this tool with the complete Markdown audit report. "+
+				"Include an executive summary and a categorised list of gaps / open questions.",
+			func(p writeAnalysisParams, _ copilot.ToolInvocation) (string, error) {
+				logf("debug", "tool:write_analysis bytes=%d", len(p.Content))
+				capturedAnalysis = p.Content
+				return "Analysis captured.", nil
+			}))
+		fileNames := make([]string, len(fileTools))
+		for i, t := range fileTools {
+			fileNames[i] = t.Name
+		}
+		logf("debug", "audit:file:whitelist tools=%v", fileNames)
+
+		fileSysMsg := baseSysMsg + "\n\n---\n\n" +
+			"AUDIT MODE (Report): analyse the documentation, identify information gaps, " +
+			"and call `write_analysis` with a comprehensive Markdown report including " +
+			"an executive summary and categorised open questions."
+
+		client := copilot.NewClient(&copilot.ClientOptions{LogLevel: "error"})
+		if err := client.Start(ctx); err != nil {
+			return fmt.Errorf("starting copilot client: %w", err)
+		}
+		defer client.Stop() //nolint:errcheck
+
+		session, err := client.CreateSession(ctx, buildSessionCfg(fileTools, fileNames, fileSysMsg))
+		if err != nil {
+			return fmt.Errorf("creating audit session: %w", err)
+		}
+		defer session.Destroy() //nolint:errcheck
+		progressOn(session)
+
+		auditPrompt := "Analyse the current documentation and identify information gaps. " +
+			"Use the list_docs and read_doc tools to review all files, then proceed according to your audit instructions."
+		if _, err := session.SendAndWait(ctx, copilot.MessageOptions{Prompt: auditPrompt}); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return fmt.Errorf("audit analysis: %w", err)
+		}
+
+		if capturedAnalysis == "" {
+			return nil
+		}
+		// Resolve output path: default to .cauldocs/audit-YYYYMMDD.md.
+		if outputPath == "" {
+			cauldocsDir := config.CauldocsDir(r.configPath)
+			outputPath = filepath.Join(cauldocsDir, "audit-"+time.Now().Format("20060102")+".md")
+		}
+		if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
+			return fmt.Errorf("creating output directory: %w", err)
+		}
+		// Limit content size for security/sanity.
+		content := capturedAnalysis
+		if len(content) > 512*1024 {
+			content = content[:512*1024]
+		}
+		if err := os.WriteFile(outputPath, []byte(content), 0o644); err != nil {
+			return fmt.Errorf("writing analysis to %s: %w", outputPath, err)
+		}
+		if hooks.OnAnalysisWritten != nil {
+			hooks.OnAnalysisWritten(outputPath)
+		}
+		return nil
+	}
+	return nil
 }
 
 // IsGitRoot reports whether dir itself is the root of a git repository,
