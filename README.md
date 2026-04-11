@@ -128,6 +128,7 @@ Global flags:
 
 Subcommands:
   mix      Ingest information into the documentation (main command)
+  audit    Analyse documentation coverage and collect missing information
   view     Browse documentation in an interactive terminal viewer
   config   Show or edit the current .cauldocs.yaml configuration
   clean    Remove the .cauldocs cache directory
@@ -147,6 +148,21 @@ Flags:
 
 If no argument or flag is provided and stdin is a terminal, an interactive text editor opens.
 
+### audit
+
+```
+cauldocs audit [flags]
+
+Flags:
+  -o, --output string    Output file path (file mode only)
+      --max-questions    Maximum number of questions the agent may ask (default 10)
+```
+
+At startup you choose between two modes:
+
+- **Interactive** — the agent reads the docs, proposes targeted questions in the terminal, and integrates your answers directly into the documentation files with a Git commit.
+- **File** — the agent writes a Markdown report with all open questions to a file (default: `.cauldocs/audit-YYYYMMDD.md`). You can answer offline and feed the file back with `cauldocs mix -f <file>`.
+
 ---
 
 ## Configuration reference
@@ -159,7 +175,8 @@ If no argument or flag is provided and stdin is a terminal, an interactive text 
 | `docs_path` | string | — | Path to the documentation directory (relative or absolute) |
 | `language` | string | `en` | BCP-47 language tag for document content |
 | `commit_language` | string | `en` | BCP-47 language tag for Git commit messages |
-| `agent_timeout` | int | `300` | Max seconds to wait for an agent task to complete |
+| `agent_timeout` | int | `300` | Max seconds to wait for a single agent phase to complete |
+| `audit_max_questions` | int | `10` | Max number of questions the agent may propose in interactive audit mode |
 | `debug` | bool | `false` | Enable verbose diagnostic output |
 | `log_file` | string | — | Optional file path for debug logs |
 | `provider` | object | — | BYOK provider config (required when `auth: byok`) |
